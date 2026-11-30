@@ -83,6 +83,18 @@ def create_dataset_info(base_uri, name, readme, items_content, tags, annotations
         return ds_info
 
 
+README_WITH_YAML_TYPES = """---
+description: measurements
+date: 2023-01-09
+measured_at: 2023-01-09 14:30:00
+1: integer key
+huge: 123456789012345678901234567890
+groups: !!set {a: null}
+derived_from:
+  - uuid: 11111111-2222-4333-8444-555555555555
+"""
+
+
 class _MockApp(object):
     "Class to mock a Flask app to hold a config dict."
     pass
@@ -386,3 +398,59 @@ def test_combinations():
         ]
     }
     assert _dict_to_mongo_query(query) == expected_mongo_query
+
+
+def test_parse_readme_is_bson_compatible():
+    """YAML types BSON cannot encode are converted (dates, timestamps,
+    non-string keys, integers beyond 64 bit, sets)."""
+    import bson
+    from dserver_search_plugin_mongo.utils_search import _parse_readme
+
+    parsed = _parse_readme(README_WITH_YAML_TYPES)
+    assert parsed["date"] == "2023-01-09"
+    assert parsed["measured_at"] == "2023-01-09T14:30:00"
+    assert parsed["1"] == "integer key"
+    assert parsed["huge"] == "123456789012345678901234567890"
+    assert parsed["groups"] == ["a"]
+    assert parsed["derived_from"] == [
+        {"uuid": "11111111-2222-4333-8444-555555555555"}]
+    bson.encode({"readme_parsed": parsed})  # must not raise
+
+    # Plain values are kept, non-mapping READMEs are not parsed.
+    assert _parse_readme("---\nn: 1\nok: true\nx: 1.5") == \
+        {"n": 1, "ok": True, "x": 1.5}
+    assert _parse_readme("just text") is None
+    assert _parse_readme(None) is None
+
+
+def test_register_readme_with_dates(tmp_mongo_db):  # NOQA
+    """A README with an unquoted date could not be registered (0.5.0)."""
+    ds_info = create_dataset_info(
+        base_uri="s3://store",
+        name="dated",
+        readme=README_WITH_YAML_TYPES,
+        items_content=["a"],
+        tags=[],
+        annotations={},
+        creator="farmer"
+    )
+
+    mongo_search = MongoSearch()
+    app = _MockApp()
+    app.config = {
+        "SEARCH_MONGO_URI": MONGO_URI,
+        "SEARCH_MONGO_DB": tmp_mongo_db,
+        "SEARCH_MONGO_COLLECTION": "datasets",
+        "MONGO_URI": MONGO_URI,
+        "MONGO_DB": tmp_mongo_db,
+        "MONGO_COLLECTION": "datasets",
+    }
+    mongo_search.init_app(app)
+
+    mongo_search.register_dataset(ds_info)
+    assert len(mongo_search.search({"base_uris": ["s3://store"]})) == 1
+
+    doc = MongoClient(MONGO_URI)[tmp_mongo_db]["datasets"].find_one(
+        {"uri": ds_info["uri"]})
+    assert doc["readme"] == ds_info["readme"]  # verbatim
+    assert doc["readme_parsed"]["date"] == "2023-01-09"
